@@ -1,0 +1,142 @@
+#! /usr/bin/python3
+
+# This is a wrapper for iccarm that enables compatibility with VSCode Intellisense compiler querying.
+
+import re
+import sys
+from os import WEXITSTATUS, system
+from pathlib import Path
+from subprocess import DEVNULL, check_call, run
+from tempfile import TemporaryDirectory
+from typing import List
+
+SCRIPT_PATH = Path(__file__).parent
+IAR_PATH = SCRIPT_PATH / "iccarm-orig"
+
+
+def remove_if_present(lst: list, e):
+    if e in lst:
+        lst.remove(e)
+
+
+def get_include_paths(args: List[str]) -> List[str]:
+    with TemporaryDirectory() as tmpdir:
+        include_test_path = Path(tmpdir) / "test.c"
+
+        with include_test_path.open("w") as f:
+            f.write('#include "asdfghjklqwertyuiop"\n')
+
+        args = list(args)
+        args.insert(0, str(IAR_PATH))
+        args.append(str(include_test_path))
+        p = run(args, capture_output=True, cwd=tmpdir)
+
+        include_path_regex = re.compile(r"\s*searched: \"(?P<path>[^\"]+)\"")
+        matches = include_path_regex.finditer(p.stderr.decode())
+
+        include_paths = [match.groupdict()["path"] for match in matches]
+        remove_if_present(include_paths, tmpdir + "/")
+        return include_paths
+
+
+def get_macros(args: List[str]) -> str:
+    with TemporaryDirectory() as tmpdir:
+        test_file_path = Path(tmpdir) / "test2.c"
+        test_file_path.write_text("#include <stdint.h>\n\n")
+
+        output_path = Path(tmpdir) / "macros.h"
+
+        args = list(args)
+        args.insert(0, str(IAR_PATH))
+        args.append("--predef_macros")
+        args.append(str(output_path))
+        args.append(str(test_file_path))
+        check_call(args, stdout=DEVNULL, stderr=DEVNULL, cwd=tmpdir)
+
+        return output_path.read_text()
+
+
+def output_include_paths(paths: List[str]) -> None:
+    print('#include "..." search starts here:')
+    print("#include <...> search starts here:")
+
+    for path in paths:
+        print(f" {path}")
+
+    print("End of search list.")
+
+
+def output_macros(macros: str) -> None:
+    print('# 1 "nul"')
+    print('# 1 "<built-in>" 1')
+    print('# 1 "<built-in>" 3')
+    print(macros.strip())
+    print('# 1 "<command line>" 1')
+    print('# 1 "<built-in>" 2')
+    print('# 1 "nul" 2')
+
+
+def handle_duplicated_optimization_option(args: List[str]) -> List[str]:
+    ret_args = args.copy()
+
+    # keep last -O option only
+    optimization_options = [arg for arg in args if re.match(r"-O[a-z]+", arg)]
+    if len(optimization_options) > 1:
+        for opt in optimization_options[:-1]:
+            ret_args.remove(opt)
+
+    return ret_args
+
+
+def main():
+    querying = "-Wp,-v" in sys.argv or "-dM" in sys.argv or "/dev/null" in sys.argv
+
+    if not querying:
+        sys.exit(
+            WEXITSTATUS(
+                system(
+                    str(IAR_PATH)
+                    + " "
+                    + " ".join(handle_duplicated_optimization_option(sys.argv[1:]))
+                )
+            )
+        )
+
+    args = sys.argv[1:]
+
+    if args[0] == "-dumpmachine":
+        print("arm-pc-linux-gnu")
+        sys.exit(0)
+
+    if "c++" in args:
+        args.append("--c++")
+        args.append("--libc++")
+
+    # Remove known compiler querying flags
+    remove_if_present(args, "-Wp,-v")
+    remove_if_present(args, "-E")
+    remove_if_present(args, "-dD")
+    remove_if_present(args, "-x")
+    remove_if_present(args, "c++")
+    remove_if_present(args, "c")
+    remove_if_present(args, "-fno-blocks")
+    remove_if_present(args, "/dev/null")
+    remove_if_present(args, "-std=c++17")
+    remove_if_present(args, "-std=c++14")
+    remove_if_present(args, "-std=c++11")
+    remove_if_present(args, "-std=c17")
+    remove_if_present(args, "-m64")
+    remove_if_present(args, "-m32")
+    remove_if_present(args, "-dM")
+    remove_if_present(args, "-v")
+
+    include_paths = get_include_paths(args)
+    print(
+        "clang -cc1 version 14.0.0 based upon LLVM 14.0.0 default target arm-pc-linux-gnu"
+    )  # emulate clang
+    output_include_paths(include_paths)
+    output_macros(get_macros(args))
+
+
+if __name__ == "__main__":
+    main()
